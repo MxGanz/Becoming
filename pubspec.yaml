@@ -1,0 +1,20 @@
+name: becoming
+description: Becoming, a private offline timeline
+publish_to: none
+version: 0.1.0+1
+environment:
+  sdk: '>=3.8.0 <4.0.0'
+dependencies:
+  flutter:
+    sdk: flutter
+  file_picker: 10.2.0
+  path_provider: 2.1.5
+  cryptography: 2.7.0
+  image: 4.5.4
+  image_picker: ^1.2.4
+  shared_preferences: ^2.5.6
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+flutter:
+  uses-material-design: true
