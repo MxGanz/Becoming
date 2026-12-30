@@ -1,35 +1,69 @@
 import 'dart:convert';
 import 'dart:io';
 import 'dart:isolate';
-import 'dart:typed_data';
 import 'package:flutter/material.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:image_picker/image_picker.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'imports.dart';
 import 'store.dart';
 
 void main() => runApp(const Becoming());
 
 class Becoming extends StatefulWidget {
-  const Becoming({super.key});
+  const Becoming({
+    super.key,
+    this.supportDirectory = getApplicationSupportDirectory,
+    this.takePhoto = capturePhoto,
+  });
+  final Future<Directory> Function() supportDirectory;
+  final Future<String?> Function() takePhoto;
+
   @override
   State<Becoming> createState() => _Becoming();
 }
 
-final nav = GlobalKey<NavigatorState>();
-final messenger = GlobalKey<ScaffoldMessengerState>();
-void tell(String msg) =>
-    messenger.currentState?.showSnackBar(SnackBar(content: Text(msg)));
 String date(String iso) => iso.substring(0, 10);
 Future<String> encode(RowData data, String key) =>
     Isolate.run(() => pack(data, key));
 Future<RowData> decode(String data, String key) =>
     Isolate.run(() => unpack(data, key));
 
-class _Becoming extends State<Becoming> {
+class _VaultLocked implements Exception {}
+
+class _VaultRoutes extends NavigatorObserver {
+  final routes = <Route<dynamic>>[];
+
+  @override
+  void didPush(Route<dynamic> route, Route<dynamic>? previousRoute) =>
+      routes.add(route);
+
+  @override
+  void didPop(Route<dynamic> route, Route<dynamic>? previousRoute) =>
+      routes.remove(route);
+
+  @override
+  void didRemove(Route<dynamic> route, Route<dynamic>? previousRoute) =>
+      routes.remove(route);
+
+  void closePrivateRoutes() {
+    for (final route in routes.skip(1).toList().reversed) {
+      navigator?.removeRoute(route);
+    }
+  }
+}
+
+class _Becoming extends State<Becoming> with WidgetsBindingObserver {
+  final nav = GlobalKey<NavigatorState>();
+  final messenger = GlobalKey<ScaffoldMessengerState>();
+  final vaultRoutes = _VaultRoutes();
   RowData d = fresh();
   String password = '';
+  bool foreground = true;
+  String? resumeNotice;
+  int vaultSession = 0;
+  Future<void> Function()? pendingImport;
   final Set<String> selectedMetrics = {body.first};
   String selectedRange = 'All time';
   DateTimeRange? customRange;
@@ -42,25 +76,83 @@ class _Becoming extends State<Becoming> {
   bool fakeGameActive = false;
   int fakeGameScore = 0;
   late File file;
+  late SharedPreferences preferences;
+  bool warnAboutPlaintext = true;
   BuildContext get ui => nav.currentContext!;
   List<RowData> get rows => (d['rows'] as List).cast<RowData>();
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     WidgetsBinding.instance.addPostFrameCallback((_) {
       initialize();
     });
   }
 
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      foreground = true;
+      final notice = resumeNotice;
+      resumeNotice = null;
+      if (notice != null) tell(notice);
+    } else if (foreground &&
+        (state == AppLifecycleState.hidden ||
+            state == AppLifecycleState.paused ||
+            state == AppLifecycleState.detached)) {
+      foreground = false;
+      lockVault();
+    }
+  }
+
+  void lockVault() {
+    setState(() {
+      vaultSession++;
+      password = '';
+      d = fresh();
+      locked = true;
+      fakeGameActive = false;
+      tab = 0;
+    });
+    vaultRoutes.closePrivateRoutes();
+    messenger.currentState?.clearSnackBars();
+    imageCache.clear();
+    imageCache.clearLiveImages();
+  }
+
+  void requireSession(int session) {
+    if (!mounted || !foreground || session != vaultSession)
+      throw _VaultLocked();
+  }
+
+  void tell(String message) {
+    if (!mounted) return;
+    if (!foreground) {
+      resumeNotice = message;
+      return;
+    }
+    messenger.currentState?.showSnackBar(SnackBar(content: Text(message)));
+  }
+
   Future<void> run(Future<void> Function() f) async {
-    if (busy) return;
+    if (busy || !foreground) return;
     setState(() => busy = true);
     try {
       await f();
+    } on _VaultLocked {
+      // Backgrounding dismisses the active vault operation.
+    } on ImportLimit catch (error) {
+      tell(error.message);
     } catch (_) {
       tell('Could not complete. Check the file, password and storage.');
     } finally {
-      setState(() => busy = false);
+      if (mounted) setState(() => busy = false);
     }
   }
 
@@ -137,12 +229,13 @@ class _Becoming extends State<Becoming> {
     if (busy || !mounted) return;
     setState(() => busy = true);
     try {
-      file = File('${(await getApplicationSupportDirectory()).path}/vault');
-      final preferences = await SharedPreferences.getInstance();
+      file = File('${(await widget.supportDirectory()).path}/vault');
+      preferences = await SharedPreferences.getInstance();
       fakeLockEnabled = preferences.getBool('fakeLockScreen') ?? false;
-      if (!fakeLockEnabled) await loadVault();
+      warnAboutPlaintext = preferences.getBool('warnAboutPlaintext') ?? true;
       initialized = true;
       initializationFailed = false;
+      if (Platform.isAndroid) await recoverCameraPhoto();
     } catch (_) {
       initializationFailed = true;
       tell('Could not complete. Check the file, password and storage.');
@@ -151,45 +244,128 @@ class _Becoming extends State<Becoming> {
     }
   }
 
+  Future<void> setPlaintextWarning(bool enabled) async {
+    if (!await preferences.setBool('warnAboutPlaintext', enabled)) {
+      throw StateError('Could not save the privacy reminder preference.');
+    }
+    warnAboutPlaintext = enabled;
+  }
+
+  Future<({bool protect, bool hide})?> plaintextWarning() {
+    var hide = false;
+    return showDialog<({bool protect, bool hide})>(
+      context: ui,
+      barrierDismissible: false,
+      builder: (context) => StatefulBuilder(
+        builder: (context, refresh) => AlertDialog(
+          title: const Text('Vault encryption is off'),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const Text(
+                'Your entries and photos are stored without a vault password.',
+              ),
+              CheckboxListTile(
+                title: const Text('Don’t show again'),
+                value: hide,
+                onChanged: (value) => refresh(() => hide = value ?? false),
+              ),
+            ],
+          ),
+          actions: [
+            TextButton(
+              onPressed: () =>
+                  Navigator.pop(context, (protect: false, hide: hide)),
+              child: const Text('Continue unencrypted'),
+            ),
+            FilledButton(
+              onPressed: () =>
+                  Navigator.pop(context, (protect: true, hide: hide)),
+              child: const Text('Enable encryption'),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
   Future<void> loadVault() async {
-    file = File('${(await getApplicationSupportDirectory()).path}/vault');
+    final session = vaultSession;
+    RowData next;
+    String key;
     if (await file.exists()) {
       final raw = await file.readAsString();
-      final p = raw.startsWith('P1.') ? await prompt('Unlock Becoming') : '';
-      if (p == null) return;
-      d = await decode(raw, p);
-      password = p;
+      requireSession(session);
+      final candidate = raw.startsWith('P1.')
+          ? await prompt('Unlock Becoming')
+          : '';
+      if (candidate == null) return;
+      requireSession(session);
+      key = candidate;
+      next = await decode(raw, key);
+      requireSession(session);
+      if (key.isEmpty && warnAboutPlaintext) {
+        final choice = await plaintextWarning();
+        if (choice == null) return;
+        requireSession(session);
+        if (choice.protect) {
+          final protection = await prompt('Protect this device', confirm: true);
+          if (protection == null) return;
+          requireSession(session);
+          await save(next, protection);
+          key = protection;
+        }
+        if (choice.hide) await setPlaintextWarning(false);
+      }
+    } else {
+      requireSession(session);
+      final protection = await prompt('Set your vault password', confirm: true);
+      if (protection == null) return;
+      requireSession(session);
+      next = fresh();
+      key = protection;
+      await save(next, key);
     }
+    requireSession(session);
+    d = next;
+    password = key;
     locked = false;
     fakeGameActive = false;
+    final imported = pendingImport;
+    pendingImport = null;
+    if (imported != null) await imported();
   }
 
   Future<void> open() => run(loadVault);
   Future<void> setFakeLock(bool enabled) => run(() async {
-    final preferences = await SharedPreferences.getInstance();
     if (!await preferences.setBool('fakeLockScreen', enabled)) {
       throw StateError('Could not save fake lock screen preference.');
     }
     fakeLockEnabled = enabled;
-    if (enabled) {
-      password = '';
-      d = fresh();
-      locked = true;
-      fakeGameActive = false;
-      tab = 0;
-      imageCache.clear();
-    }
+    if (enabled) lockVault();
   });
   Future<void> save(RowData next, [String? replacement]) async {
+    final session = vaultSession;
+    requireSession(session);
     final key = replacement ?? password;
     final tmp = File('${file.path}.new');
-    await tmp.writeAsString(await encode(next, key), flush: true);
-    await tmp.rename(file.path);
-    d = next;
-    password = key;
+    final raw = await encode(next, key);
+    requireSession(session);
+    try {
+      await tmp.writeAsString(raw, flush: true);
+      requireSession(session);
+      await tmp.rename(file.path);
+    } finally {
+      if (await tmp.exists()) await tmp.delete();
+    }
+    if (mounted && session == vaultSession) {
+      d = next;
+      password = key;
+    }
   }
 
   Future<void> backup(bool secure) => run(() async {
+    final session = vaultSession;
     final key = secure ? await prompt('Backup password', confirm: true) : '';
     if (key == null ||
         !secure &&
@@ -198,38 +374,134 @@ class _Becoming extends State<Becoming> {
               'Anyone with the file can read your history and photos. Select local storage.',
             ))
       return;
+    requireSession(session);
     final raw = await encode(d, key);
+    final bytes = utf8.encode(raw);
+    if (bytes.length > backupImportLimit) {
+      throw const ImportLimit('This backup exceeds the 32 MiB restore limit.');
+    }
     await decode(raw, key);
+    requireSession(session);
     final result = await FilePicker.platform.saveFile(
       fileName: 'Becoming-${DateTime.now().millisecondsSinceEpoch}.becoming',
-      bytes: utf8.encode(raw),
+      bytes: bytes,
     );
-    if (result != null) tell('Exported ${rows.length} entries.');
+    if (result != null) tell('Backup exported.');
   });
   Future<void> restore() => run(() async {
-    final picked = await FilePicker.platform.pickFiles(withData: true);
-    await FilePicker.platform.clearTemporaryFiles();
-    if (picked == null) return;
-    final raw = utf8.decode(picked.files.single.bytes!);
+    lockVault();
+    final bytes = await pickImport(photo: false);
+    if (bytes != null) pendingImport = () => restoreBackup(bytes);
+  });
+
+  Future<void> restoreBackup(List<int> bytes) async {
+    final session = vaultSession;
+    final raw = utf8.decode(bytes);
     final key = raw.startsWith('P1.') ? await prompt('Backup password') : '';
     if (key == null) return;
+    requireSession(session);
     final next = await decode(raw, key);
+    requireSession(session);
+    await validateBackupPhotos(next);
+    requireSession(session);
     if (await ask(
       'Replace entire history?',
       'Restore ${next["rows"].length} entries and settings. Current entries will be replaced. Device encryption stays ${password.isEmpty ? "off" : "on"}.',
-    ))
+    )) {
+      requireSession(session);
       await save(next);
-  });
-  Future<void> edit(String kind, [RowData? old]) => run(() async {
+    }
+  }
+
+  Future<void> edit(String kind, [RowData? old]) =>
+      run(() => editEntry(kind, old));
+
+  Future<void> editEntry(String kind, RowData? old, {RowData? draft}) async {
+    final session = vaultSession;
+    ({ImageSource source, RowData draft})? request;
     final entry = await nav.currentState!.push<RowData>(
-      MaterialPageRoute(builder: (_) => Editor(kind, d, old)),
+      MaterialPageRoute(
+        builder: (context) => Editor(
+          kind,
+          d,
+          draft ?? old,
+          onPickPhoto: (source, draft) {
+            request = (source: source, draft: draft);
+            Navigator.pop(context);
+          },
+        ),
+      ),
     );
-    if (entry == null) return;
-    final updated = [...rows]..remove(old);
+    requireSession(session);
+    if (entry != null) {
+      await saveEntry(entry, old);
+    } else if (request case (source: final source, draft: final draft)) {
+      await pickPhoto(source, draft, old);
+    }
+  }
+
+  Future<void> pickPhoto(
+    ImageSource source,
+    RowData draft,
+    RowData? old,
+  ) async {
+    lockVault();
+    pendingImport = () => editEntry('Photos', old, draft: draft);
+    if (source == ImageSource.camera) {
+      final photo = await widget.takePhoto();
+      if (photo != null) queueCapture({...draft, 'photo': photo}, old);
+    } else {
+      final bytes = await pickImport(photo: true);
+      if (bytes == null) return;
+      final photo = await resizePhoto(bytes);
+      pendingImport = () =>
+          editEntry('Photos', old, draft: {...draft, 'photo': photo});
+    }
+  }
+
+  void queueCapture(RowData entry, RowData? old) {
+    pendingImport = () async {
+      try {
+        await saveEntry(entry, old);
+      } catch (_) {
+        queueCapture(entry, old);
+        rethrow;
+      }
+      tell('Photo saved.');
+    };
+  }
+
+  Future<void> recoverCameraPhoto() async {
+    try {
+      final recovered = await ImagePicker().retrieveLostData();
+      final capture = recovered.files?.firstOrNull;
+      if (capture == null) return;
+      final photo = await prepareCapture(capture);
+      queueCapture({
+        'kind': 'Photos',
+        'date': DateTime.now().toIso8601String(),
+        'note': '',
+        'values': <String, num>{},
+        'photo': photo,
+      }, null);
+    } catch (_) {
+      tell('Could not recover the camera photo.');
+    }
+  }
+
+  Future<void> saveEntry(RowData entry, RowData? old) async {
+    final updated = [...rows];
+    if (old != null && !updated.remove(old)) {
+      // An external picker locks the vault, so reopening reconstructs its rows.
+      final original = jsonEncode(old);
+      final index = updated.indexWhere((row) => jsonEncode(row) == original);
+      if (index != -1) updated.removeAt(index);
+    }
     if (entry.isNotEmpty) updated.add(entry);
     updated.sort((a, b) => b['date'].compareTo(a['date']));
     await save({...d, 'rows': updated});
-  });
+  }
+
   Widget heading(String text) => Padding(
     padding: const EdgeInsets.fromLTRB(4, 22, 4, 10),
     child: Text(
@@ -529,15 +801,27 @@ class _Becoming extends State<Becoming> {
           Text(
             password.isEmpty
                 ? 'App files are unencrypted.'
-                : 'Password required on launch or after manual lock.',
+                : 'Password required after launch, backgrounding, or manual lock.',
           ),
           OutlinedButton(
             onPressed: () => run(() async {
+              final session = vaultSession;
               if (password.isEmpty) {
                 final p = await prompt('Protect this device', confirm: true);
-                if (p != null) await save(d, p);
-              } else if (await prompt('Confirm current password') == password) {
-                await save(d, '');
+                if (p != null) {
+                  requireSession(session);
+                  await save(d, p);
+                }
+              } else {
+                final current = await prompt('Confirm current password');
+                if (current == null || current != password) return;
+                if (await ask(
+                  'Remove vault encryption?',
+                  'Entries and photos will be saved without a vault password.',
+                )) {
+                  requireSession(session);
+                  await save(d, '');
+                }
               }
             }),
             child: Text(
@@ -545,6 +829,13 @@ class _Becoming extends State<Becoming> {
                   ? 'Enable password encryption'
                   : 'Remove device encryption',
             ),
+          ),
+          SwitchListTile(
+            title: const Text('Remind me when encryption is off'),
+            value: warnAboutPlaintext,
+            onChanged: busy
+                ? null
+                : (value) => run(() => setPlaintextWarning(value)),
           ),
           SwitchListTile(
             title: const Text('Use fake lock screen'),
@@ -582,6 +873,7 @@ class _Becoming extends State<Becoming> {
     );
     return MaterialApp(
       navigatorKey: nav,
+      navigatorObservers: [vaultRoutes],
       scaffoldMessengerKey: messenger,
       debugShowCheckedModeBanner: false,
       theme: ThemeData(colorScheme: scheme),
@@ -593,19 +885,10 @@ class _Becoming extends State<Becoming> {
                 : ['Becoming', 'Trends', 'Photos', 'Settings'][tab],
           ),
           actions: [
-            if (!locked && (password.isNotEmpty || fakeLockEnabled))
+            if (!locked)
               IconButton(
                 tooltip: 'Lock',
-                onPressed: busy
-                    ? null
-                    : () => setState(() {
-                        password = '';
-                        d = fresh();
-                        locked = true;
-                        fakeGameActive = false;
-                        tab = 0;
-                        imageCache.clear();
-                      }),
+                onPressed: busy ? null : lockVault,
                 icon: const Icon(Icons.lock_outline),
               ),
           ],
@@ -632,9 +915,18 @@ class _Becoming extends State<Becoming> {
                       onSecretUnlock: open,
                     )
                   : Center(
-                      child: FilledButton(
-                        onPressed: open,
-                        child: const Text('Open Becoming'),
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          if (pendingImport != null)
+                            const Text(
+                              'Open your vault to continue the import.',
+                            ),
+                          FilledButton(
+                            onPressed: open,
+                            child: const Text('Open Becoming'),
+                          ),
+                        ],
                       ),
                     )
             : ListView(
@@ -760,7 +1052,8 @@ class Editor extends StatefulWidget {
   final String kind;
   final RowData data;
   final RowData? old;
-  const Editor(this.kind, this.data, this.old, {super.key});
+  final void Function(ImageSource source, RowData draft)? onPickPhoto;
+  const Editor(this.kind, this.data, this.old, {super.key, this.onPickPhoto});
   @override
   State<Editor> createState() => _Editor();
 }
@@ -771,9 +1064,8 @@ class _Editor extends State<Editor> {
       ? DateTime.now()
       : DateTime.parse(widget.old!['date']);
   late String note = widget.old?['note'] ?? '';
-  late String? photo = widget.old?['photo'];
+  late final String? photo = widget.old?['photo'];
   final fields = <String, String>{};
-  bool processing = false;
   String error = '';
   @override
   void initState() {
@@ -791,36 +1083,13 @@ class _Editor extends State<Editor> {
     }
   }
 
-  Future<void> pick(ImageSource source) async {
-    setState(() => processing = true);
-    try {
-      final Uint8List? bytes;
-      if (source == ImageSource.camera) {
-        final captured = await ImagePicker().pickImage(source: source);
-        bytes = await captured?.readAsBytes();
-      } else {
-        final picked = await FilePicker.platform.pickFiles(
-          type: FileType.custom,
-          allowedExtensions: ['jpg', 'jpeg', 'png'],
-          withData: true,
-        );
-        await FilePicker.platform.clearTemporaryFiles();
-        bytes = picked?.files.single.bytes;
-      }
-      if (bytes != null) {
-        final imageBytes = bytes;
-        final result = await Isolate.run(
-          () => base64Encode(shrink(imageBytes)),
-        );
-        photo = result;
-        error = '';
-      }
-    } catch (_) {
-      error = 'Choose a smaller JPEG or PNG.';
-    } finally {
-      if (mounted) setState(() => processing = false);
-    }
-  }
+  RowData entry(Map<String, num> values) => {
+    'kind': kind,
+    'date': when.toIso8601String(),
+    'note': note.trim(),
+    'values': values,
+    if (photo != null) 'photo': photo,
+  };
 
   void submit() {
     final values = <String, num>{};
@@ -845,25 +1114,14 @@ class _Editor extends State<Editor> {
       setState(() => error = 'Add a reading, photo or note before saving.');
       return;
     }
-    Navigator.pop(context, <String, dynamic>{
-      'kind': kind,
-      'date': when.toIso8601String(),
-      'note': note.trim(),
-      'values': values,
-      if (photo != null) 'photo': photo,
-    });
+    Navigator.pop(context, entry(values));
   }
 
   @override
   Widget build(BuildContext context) => Scaffold(
     appBar: AppBar(
       title: Text(kind),
-      actions: [
-        TextButton(
-          onPressed: processing ? null : submit,
-          child: const Text('Save'),
-        ),
-      ],
+      actions: [TextButton(onPressed: submit, child: const Text('Save'))],
     ),
     body: Column(
       children: [
@@ -933,16 +1191,22 @@ class _Editor extends State<Editor> {
                   spacing: 8,
                   children: [
                     OutlinedButton.icon(
-                      onPressed: processing
+                      onPressed: widget.onPickPhoto == null
                           ? null
-                          : () => pick(ImageSource.camera),
+                          : () => widget.onPickPhoto!(
+                              ImageSource.camera,
+                              entry({}),
+                            ),
                       icon: const Icon(Icons.camera_alt_outlined),
-                      label: Text(processing ? 'Preparing…' : 'Take photo'),
+                      label: const Text('Take photo'),
                     ),
                     OutlinedButton.icon(
-                      onPressed: processing
+                      onPressed: widget.onPickPhoto == null
                           ? null
-                          : () => pick(ImageSource.gallery),
+                          : () => widget.onPickPhoto!(
+                              ImageSource.gallery,
+                              entry({}),
+                            ),
                       icon: const Icon(Icons.photo_library_outlined),
                       label: const Text('Choose from device'),
                     ),
@@ -976,10 +1240,7 @@ class _Editor extends State<Editor> {
                   ),
                 ),
               const SizedBox(height: 20),
-              FilledButton(
-                onPressed: processing ? null : submit,
-                child: const Text('Save entry'),
-              ),
+              FilledButton(onPressed: submit, child: const Text('Save entry')),
               if (widget.old != null)
                 TextButton(
                   onPressed: () async {

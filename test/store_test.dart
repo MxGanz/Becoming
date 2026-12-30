@@ -13,9 +13,7 @@ void main() {
       'note': 'test',
       'values': {'Waist': 38.5},
       'date': '2026-01-01',
-      'photo': base64Encode(
-        shrink(im.encodePng(im.Image(width: 50, height: 50))),
-      ),
+      'photo': base64Encode(im.encodeJpg(im.Image(width: 50, height: 50))),
     });
     expect(await unpack(await pack(d, ''), ''), d);
     final raw = await pack(d, 'a test password');

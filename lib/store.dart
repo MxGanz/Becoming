@@ -1,7 +1,5 @@
 import 'dart:convert';
-import 'dart:typed_data';
 import 'package:cryptography/cryptography.dart';
-import 'package:image/image.dart' as im;
 
 typedef RowData = Map<String, dynamic>;
 const body = [
@@ -78,30 +76,15 @@ RowData validate(RowData d) {
       );
     }
     if (r['kind'] == 'Photos') {
-      check(im.decodeJpg(base64Decode(r['photo'])) != null);
+      final photo = r['photo'];
+      check(
+        photo is String && photo.isNotEmpty && photo.length <= 8 * 1024 * 1024,
+      );
+    } else {
+      check(!r.containsKey('photo'));
     }
   }
   return d;
-}
-
-Uint8List shrink(Uint8List bytes) {
-  var img = im.bakeOrientation(im.decodeImage(bytes)!);
-  if (img.width > 1280 || img.height > 1280) {
-    img = im.copyResize(
-      img,
-      width: img.width >= img.height ? 1280 : null,
-      height: img.height > img.width ? 1280 : null,
-    );
-  }
-  return im.encodeJpg(
-    im.Image.fromBytes(
-      width: img.width,
-      height: img.height,
-      bytes: img.getBytes(order: im.ChannelOrder.rgb).buffer,
-      numChannels: 3,
-    ),
-    quality: 85,
-  );
 }
 
 final cipher = AesGcm.with256bits();
@@ -122,16 +105,25 @@ Future<String> pack(RowData data, String password) async {
 
 Future<RowData> unpack(String raw, String password) async {
   if (raw.startsWith('P1.')) {
-    final parts = raw.split('.');
+    // A P1 salt is 24 bytes, encoded as 32 Base64 characters.
+    const separator = 35;
+    if (raw.length <= separator ||
+        raw.indexOf('.', 3) != separator ||
+        raw.lastIndexOf('.') != separator) {
+      throw const FormatException('Invalid vault header');
+    }
     final box = SecretBox.fromConcatenation(
-      base64Decode(parts[2]),
+      base64Decode(raw.substring(separator + 1)),
       nonceLength: 12,
       macLength: 16,
     );
     raw = utf8.decode(
       await cipher.decrypt(
         box,
-        secretKey: await derive(password, base64Decode(parts[1])),
+        secretKey: await derive(
+          password,
+          base64Decode(raw.substring(3, separator)),
+        ),
       ),
     );
   }
